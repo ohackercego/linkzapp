@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+sidecar/node_modules/
+sidecar/package-lock.json
+.kaggle/
