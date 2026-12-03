@@ -1,303 +1,338 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sidecar do LinkZapp: ponte HTTP <-> @florydev/linkedin-api-voyager.
-// O Python (provedor Voyager) chama este servidor local; o Node fala com
-// a Voyager (que só funciona server-side — o navegador bloqueia por CORS).
-//
-// Rotas (POST, JSON):
-//   /sessao  {li_at, JSESSIONID}  -> configura a Voyager
-//   /me                       -> perfil do logado
-//   /feed  {limite, cursor}   -> posts do feed de notícias
-//   /post  {urn}              -> um post
-//   /inbox {limite}           -> conversas de mensagem direta
-//   /mensagens {conversa, limite} -> mensagens da conversa
-//   /enviar {conversa, texto} -> envia mensagem direta
-//   /conexoes {limite}        -> conexões de 1º grau
-//   /convites_recebidos       -> convites pendentes
-//   /convites_enviados        -> convites enviados
-//   /aceitar_convite {urn}    -> aceita convite
-//   /convidar {perfil, mensagem} -> manda convite
-//   /seguir {perfil} / /deixar_de_seguir {perfil}
-//   /buscar_pessoas {texto, limite} -> busca
-//   /buscar_empresas {texto, limite}
-//   /perfil {alvo}            -> perfil completo (seções)
-//   /reagir {urn, tipo}       -> reage a um post (experimental)
-//   /comentar {urn, texto}    -> comenta (experimental)
-//   /publicar {texto}         -> publica no feed (experimental)
-//   /sse                      -> stream SSE do LinkedIn (GET, streaming)
-//
-// Porta: 8720 (só localhost).
+// Sidecar do LinkZapp v2: ponte HTTP -> CDP (Chrome real do usuario).
+// O LinkedIn derruba sessoes usadas fora do navegador real: chamando
+// fetch() DENTRO de uma aba do linkedin.com aberta pelo Chrome do
+// usuario, cada chamada sai identica as do site.
 const express = require("express");
-const {
-  Client,
-  getMe,
-  getUserMiniProfile,
-  getPosts,
-  getPostLinkedin,
-  getUserPosts,
-  getCommentsByPostUrl,
-  organizeInbox,
-  getMessagingInboxConversations,
-  getMyConnections,
-  receivedInvitation,
-  sentInvitation,
-  sendConnectionRequest,
-  removeConnection,
-  followProfile,
-  unfollowProfile,
-  getProfileConnections,
-  getProfileFollowers,
-  getProfileFollowing,
-  searchPeople,
-  getCompany,
-  getLinkedinSkills,
-  getLinkedinEducation,
-  getLinkedinCertifications,
-  getLinkedinProjects,
-  getLinkedinLanguages,
-  getLinkedinExperiences,
-  getLinkedinExperiencesFlat,
-  getLinkedinRecommendations,
-  getProfileSectionAbout,
-  linkedinSSE,
-} = require("@florydev/linkedin-api-voyager");
+const { chromium } = require("playwright-core");
+const os = require("os");
+const path = require("path");
+const fs = require("fs");
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
 
-let credenciais = null;
+const PORTA = 8720;
+const PORTA_CDP = 9223;
+const PERFIL = path.join(os.tmpdir(), "..", "Local", "LinkZapp", "chrome-profile");
+const CDP = `http://127.0.0.1:${PORTA_CDP}`;
 
-function exigirSessao(req, res) {
-  if (!credenciais) {
-    res.status(401).json({ erro: "sem cookies; envie /sessao primeiro" });
-    return false;
+let navegador = null, contexto = null, pagina_li = null;
+let estado = { modo: "", conectado: false, conta: null };
+
+function log(...a) { console.log("[linkzapp-sidecar]", ...a); }
+
+async function anexar_ou_abrir_chrome() {
+  const chromeExe = [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    path.join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
+  ].find(p => fs.existsSync(p));
+  if (!chromeExe) throw new Error("Google Chrome nao encontrado");
+  fs.mkdirSync(PERFIL, { recursive: true });
+  log("abrindo Chrome dedicado na porta", PORTA_CDP);
+  const { spawn } = require("child_process");
+  spawn(chromeExe, [
+    `--remote-debugging-port=${PORTA_CDP}`,
+    `--user-data-dir=${PERFIL}`,
+    "--no-first-run", "--no-default-browser-check",
+    "--window-size=1200,800",
+    "https://www.linkedin.com/feed/",
+  ], { stdio: "ignore", detached: false });
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    try { const r = await fetch(`${CDP}/json/version`); if (r.ok) break; } catch (_) {}
   }
-  return true;
+  navegador = await chromium.connectOverCDP(CDP);
+  contexto = navegador.contexts()[0] || await navegador.newContext();
+  pagina_li = contexto.pages().find(p => p.url().includes("linkedin.com"));
+  if (!pagina_li) pagina_li = await contexto.newPage();
+  if (!pagina_li.url().includes("linkedin.com")) {
+    await pagina_li.goto("https://www.linkedin.com/feed/", { waitUntil: "domcontentloaded", timeout: 60000 });
+  }
+  estado.modo = "chrome-dedicado";
+  return pagina_li;
+}
+
+async function garantir_pagina() {
+  if (!pagina_li || pagina_li.isClosed()) pagina_li = await anexar_ou_abrir_chrome();
+  if (!pagina_li.url().includes("linkedin.com")) {
+    try {
+      await pagina_li.goto("https://www.linkedin.com/feed/",
+        { waitUntil: "domcontentloaded", timeout: 60000 });
+    } catch (e) {
+      // ERR_HTTP_RESPONSE_CODE_FAILURE etc.: a página está num estado
+      // ruim mas os COOKIES do contexto continuam válidos — segue
+      log("goto falhou (cookies ainda valem):", String(e.message).slice(0, 80));
+    }
+  }
+  return pagina_li;
+}
+
+async function cookies_do_navegador() {
+  const page = await garantir_pagina();
+  const ctx = page.context();
+  const cookies = await ctx.cookies("https://www.linkedin.com");
+  return cookies.map(c => {
+    // o LinkedIn espera o JSESSIONID no formato exato do navegador
+    // ("ajax:123..." com aspas); o playwright devolve o valor sem aspas
+    const valor = c.name === "JSESSIONID" && !c.value.startsWith('"')
+      ? `"${c.value}"` : c.value;
+    return `${c.name}=${valor}`;
+  }).join("; ");
+}
+
+async function voyager(metodo, caminho, corpo) {
+  // O HTTP client DO NAVEGADOR (context.request): usa o cookie jar vivo
+  // do Chrome, o TLS/fingerprint do Chromium — indistinguível do site.
+  const page = await garantir_pagina();
+  const cookies_li = await page.context().cookies("https://www.linkedin.com");
+  const js = cookies_li.find(c => c.name === "JSESSIONID");
+  const csrf = js?.value || "";
+  // O fetch ORIGINAL da página (antes do wrapper do site): recriar um
+  // iframe same-origin? NÃO. Usar o XHR direto SEM headers custom que
+  // forçam preflight: o csrf-token via header É custom... o site manda
+  // csrf-token no header mesmo (fetchWrapper). O XHR quebrou por CSP?
+  // Testar os DOIS transportes: window.fetch (com wrapper, que o site
+  // usa) SEM headers custom (o wrapper adiciona csrf automaticamente):
+  const resultado = await page.evaluate(async ({ metodo, caminho, corpo }) => {
+    const opt = { method: metodo, credentials: "include" };
+    if (corpo !== undefined) {
+      opt.headers = { "content-type": "application/json",
+                      "accept": "application/vnd.linkedin.normalized+json+2.1" };
+      opt.body = JSON.stringify(corpo);
+    } else {
+      opt.headers = { "accept": "application/vnd.linkedin.normalized+json+2.1" };
+    }
+    const r = await fetch(`https://www.linkedin.com/voyager/api/${caminho}`, opt);
+    const texto = await r.text();
+    let dados = null;
+    try { dados = JSON.parse(texto); } catch (_) { dados = texto; }
+    return { status: r.status, dados };
+  }, { metodo, caminho, corpo });
+  if (resultado.status === 302 || resultado.status === 401 || resultado.status === 403) {
+    const erro = new Error(`LinkedIn recusou (${resultado.status}) — sessão pode estar deslogada`);
+    erro.status = resultado.status;
+    throw erro;
+  }
+  return resultado.dados;
+}
+
+async function voyager_dentro_da_pagina(metodo, caminho, corpo) {
+  const page = await garantir_pagina();
+  const resultado = await page.evaluate(async ({ metodo, caminho, corpo }) => {
+    const csrf = (document.cookie.match(/JSESSIONID=([^;]+)/) || [])[1] || "";
+    // XMLHttpRequest (o fetch do site é interceptado pelo wrapper dele e
+    // falha para chamadas externas)
+    return await new Promise((resolver) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(metodo, `https://www.linkedin.com/voyager/api/${caminho}`, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("accept", "application/vnd.linkedin.normalized+json+2.1");
+      xhr.setRequestHeader("csrf-token", csrf);
+      xhr.setRequestHeader("x-restli-protocol-version", "2.0.0");
+      xhr.setRequestHeader("x-li-lang", "pt_BR");
+      xhr.setRequestHeader("x-li-track", JSON.stringify({ clientVersion: "1.13.45589", mpVersion: "1.13.45589", osName: "web", timezoneOffset: 180, timezone: "America/Sao_Paulo", deviceFormFactor: "DESKTOP", mpName: "voyager-web", displayDensity: 1, displayWidth: 1536, displayHeight: 864 }));
+      if (corpo !== undefined) xhr.setRequestHeader("content-type", "application/json");
+      xhr.onload = () => {
+        let dados = null;
+        try { dados = JSON.parse(xhr.responseText); } catch (_) { dados = xhr.responseText; }
+        resolver({ status: xhr.status, dados });
+      };
+      xhr.onerror = () => resolver({ status: 0, dados: { erro: "XHR falhou (rede/CSP)" } });
+      xhr.ontimeout = () => resolver({ status: 0, dados: { erro: "XHR timeout" } });
+      xhr.send(corpo !== undefined ? JSON.stringify(corpo) : null);
+    });
+  }, { metodo, caminho, corpo });
+  if (resultado.status === 302 || resultado.status === 401 || resultado.status === 403) {
+    const erro = new Error(`LinkedIn recusou (${resultado.status}) — sessao do navegador pode estar deslogada`);
+    erro.status = resultado.status;
+    throw erro;
+  }
+  return resultado.dados;
 }
 
 function proteger(fn) {
   return async (req, res) => {
-    if (!exigirSessao(req, res)) return;
-    try {
-      const dados = await fn(req.body || {});
-      res.json(dados ?? { ok: true });
-    } catch (e) {
-      const msg = String(e && e.message ? e.message : e);
-      const status = /401|expired|sess/i.test(msg) ? 401 : 502;
-      res.status(status).json({ erro: msg });
-    }
+    try { const dados = await fn(req.body || {}); res.json(dados ?? { ok: true }); }
+    catch (e) { res.status(e.status || 502).json({ erro: String(e.message || e) }); }
   };
 }
 
-// ------------------------------------------------ sessão
-app.post("/sessao", async (req, res) => {
-  const { li_at, JSESSIONID, cookies_extras } = req.body || {};
-  if (!li_at || !JSESSIONID) {
-    return res.status(400).json({ erro: "li_at e JSESSIONID obrigatórios" });
-  }
-  const api = Client({ li_at, JSESSIONID });
-  credenciais = { li_at, JSESSIONID };
+app.get("/saudacao", (_req, res) => res.json({ app: "linkzapp-sidecar", versao: 2, modo: estado.modo, conectado: estado.conectado }));
+app.get("/estado", (_req, res) => res.json(estado));
 
-  // UA/x-li-track do Windows real (o default da lib é Mac — o LinkedIn
-  // cruza UA×cookie e derruba sessão de UA diferente do login):
-  api.defaults.headers["user-agent"] =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-  api.defaults.headers["x-li-track"] = JSON.stringify({
-    clientVersion: "1.13.45589", mpVersion: "1.13.45589", osName: "web",
-    timezoneOffset: 180, timezone: "America/Sao_Paulo",
-    deviceFormFactor: "DESKTOP", mpName: "voyager-web",
-    displayDensity: 1, displayWidth: 1536, displayHeight: 864 });
-
-  // A Voyager embute um header `cookie` HARDCODE (cookies de outra sessão)
-  // — com cookies reais de terceiros o LinkedIn responde 302 em rotas
-  // sensíveis. Sobrescrever com os cookies REAIS quando o cliente os manda:
-  if (cookies_extras && typeof cookies_extras === "string") {
-    // só sobrescreve quando o cliente manda o cookie COMPLETO do navegador
-    api.defaults.headers.cookie = cookies_extras;
-  }
-
+app.post("/injetar_cookies", async (req, res) => {
+  // cookies do arquivo netscape do usuário -> Chrome dedicado via CDP
   try {
-    const eu = await getMe();
-    res.json({ ok: true, eu });
-  } catch (e) {
-    credenciais = null;
-    const msg = String(e.message || e);
-    if (msg.includes("302") || msg.toLowerCase().includes("auth")) {
-      res.status(401).json({
-        erro: "Sessão do LinkedIn inválida ou expirada. Exporte os cookies "
-            + "de NOVO no navegador (F12 > Application > Cookies > "
-            + "li_at e JSESSIONID) e cole aqui. Se acabou de exportar, o "
-            + "LinkedIn pode ter derrubado a sessão por uso fora do "
-            + "navegador — faça login de novo e exporte imediatamente." });
-    } else {
-      res.status(401).json({ erro: msg });
+    const { lista } = req.body || {};
+    if (!Array.isArray(lista) || !lista.length) {
+      return res.status(400).json({ erro: "lista de cookies vazia" });
     }
+    const page = await garantir_pagina();
+    const ctx = page.context();
+    await ctx.addCookies(lista.map(c => ({
+      name: c.name, value: c.value,
+      domain: String(c.domain).replace(/^\./, ""),
+      path: c.path || "/",
+      secure: c.secure !== false,
+      httpOnly: c.httpOnly === true,
+      expires: c.expires && c.expires > 0 ? c.expires : -1,
+    })));
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
+    res.json({ ok: true, injetados: lista.length });
+  } catch (e) {
+    res.status(502).json({ erro: String(e.message || e) });
   }
 });
 
-// ------------------------------------------------ perfil
-app.post("/me", proteger(async () => await getMe()));
+app.post("/debug_cookies", async (_req, res) => {
+  try {
+    const page = await garantir_pagina();
+    const cookies = await page.context().cookies("https://www.linkedin.com");
+    const js = cookies.find(c => c.name === "JSESSIONID");
+    const liat = cookies.find(c => c.name === "li_at");
+    res.json({
+      js: js ? { value: js.value, domain: js.domain } : null,
+      li_at: liat ? liat.value.slice(0, 20) + "..." : null,
+      total: cookies.length,
+    });
+  } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
+});
+
+app.post("/navegar", async (req, res) => {
+  try {
+    const { url } = req.body || {};
+    const page = await garantir_pagina();
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
+    const texto = await page.evaluate(() => document.body.innerText);
+    res.json({ url: page.url(), texto: texto.slice(0, 500000) });
+  } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
+});
+
+app.post("/tela", async (_req, res) => {
+  try {
+    const page = await garantir_pagina();
+    const titulo = await page.title();
+    const url = page.url();
+    const corpo = await page.evaluate(() => document.body.innerText.slice(0, 400));
+    res.json({ titulo, url, corpo });
+  } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
+});
+
+app.post("/sessao", async (_req, res) => {
+  try {
+    const page = await anexar_ou_abrir_chrome();
+    const logado = await page.evaluate(() => {
+      const wall = document.querySelector(".sign-in-form-container, .authwall, #session_key, .login-form");
+      if (wall) return false;
+      return /Feed \| LinkedIn|Início/.test(document.title + " " + document.body.innerText.slice(0, 500));
+    });
+    if (!logado) return res.status(401).json({ erro: "O Chrome do LinkZapp nao esta logado no LinkedIn. Faca login na janela do Chrome que abriu e clique Conectar de novo." });
+    const eu = await voyager("GET", "me");
+    estado.conectado = true;
+    estado.conta = eu?.fullName || eu?.firstName || "conta";
+    res.json({ ok: true, eu });
+  } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
+});
+
+app.post("/me", proteger(async () => await voyager("GET", "me")));
 
 app.post("/perfil", proteger(async ({ alvo }) => {
-  // perfil completo: mini + todas as seções que a Voyager expõe
-  const [mini, experiencias, educacao, skills, certificacoes, projetos,
-         linguas, recomendacoes, sobre] = await Promise.all([
-    getUserMiniProfile(alvo),
-    getLinkedinExperiences(alvo).catch(() => []),
-    getLinkedinEducation(alvo).catch(() => []),
-    getLinkedinSkills(alvo).catch(() => []),
-    getLinkedinCertifications(alvo).catch(() => []),
-    getLinkedinProjects(alvo).catch(() => []),
-    getLinkedinLanguages(alvo).catch(() => []),
-    getLinkedinRecommendations(alvo).catch(() => []),
-    getProfileSectionAbout(alvo).catch(() => null),
+  const enc = encodeURIComponent(alvo);
+  const mini = await voyager("GET", `identity/dash/profiles?q=memberIdentity&memberIdentity=${enc}&decorationId=com.linkedin.voyager.dash.deco.identity.profile.WebTopCardCore-6`);
+  async function secao(tipo) {
+    try { return await voyager("GET", `identity/dash/profiles?q=memberIdentity&memberIdentity=${enc}&sections=${tipo}`); }
+    catch (_) { return null; }
+  }
+  const [posicoes, educacao, skills, certificacoes, projetos, linguas, recomendacoes, sobre] = await Promise.all([
+    secao("positionGroups"), secao("educations"), secao("skills"),
+    secao("certifications"), secao("projects"), secao("languages"),
+    secao("recommendations"), secao("about"),
   ]);
-  return { mini, experiencias, educacao, skills, certificacoes, projetos,
-           linguas, recomendacoes, sobre };
+  return { mini, posicoes, educacao, skills, certificacoes, projetos, linguas, recomendacoes, sobre };
 }));
 
-// ------------------------------------------------ feed
-app.post("/feed", proteger(async ({ limite = 30 }) => {
-  // getPosts da Voyager: o feed de notícias do LinkedIn
-  return await getPosts(limite);
-}));
-
-app.post("/post", proteger(async ({ urn }) => {
-  return await getPostLinkedin(urn);
+// feed principal (a lib Voyager tem so um stub)
+app.post("/feed", proteger(async ({ limite = 20 }) => {
+  return await voyager("GET", `feed?modulesToSummarize=NETSHARES&count=${limite}&start=0`);
 }));
 
 app.post("/posts_de", proteger(async ({ alvo, limite = 20 }) => {
-  return await getUserPosts(alvo, limite);
+  return await voyager("GET", `graphql?variables=(profileUrn:urn%3Ali%3Afsd_profile%3A${alvo},count:${limite},start:0)&queryId=voyagerFeedDashProfileUpdates.4af00b28d60ed0f1488018948daad822`);
+}));
+
+app.post("/post", proteger(async ({ url }) => {
+  const m = String(url).match(/activity-(\d+)/);
+  if (!m) throw new Error("URL sem activity-id");
+  return await voyager("GET", `feed/updates/${m[1]}`);
 }));
 
 app.post("/comentarios", proteger(async ({ url }) => {
-  return await getCommentsByPostUrl(url);
+  const m = String(url).match(/activity-(\d+)/);
+  if (!m) throw new Error("URL sem activity-id");
+  return await voyager("GET", `socialActions/urn:li:activity:${m[1]}/comments?count=20`);
 }));
 
-// ------------------------------------------------ mensagens
 app.post("/inbox", proteger(async ({ limite = 30 }) => {
-  const bruto = await getMessagingInboxConversations(limite);
-  return organizeInbox(bruto);
+  return await voyager("GET", `voyagerMessagingDashMessengerConversations?start=0&count=${limite}`);
 }));
 
 app.post("/mensagens", proteger(async ({ conversa, limite = 50 }) => {
-  // a Voyager expõe a caixa de entrada; as mensagens de UMA conversa
-  // usam o mesmo endpoint paginado pelo id da conversa
-  const bruto = await getMessagingInboxConversations(limite, conversa);
-  return bruto;
+  return await voyager("GET", `voyagerMessagingDashMessengerMessages?conversationUrn=${encodeURIComponent(conversa)}&start=0&count=${limite}`);
 }));
 
 app.post("/enviar", proteger(async ({ conversa, texto }) => {
-  // a Voyager não exporta envio de mensagem direta ainda — o sidecar
-  // usa a rota interna de mensagens do Voyager (POST /voyager/api/messenger)
-  // com a sessão já configurada
-  const { apiInstance } = require("@florydev/linkedin-api-voyager/dist/core/config");
-  const corpo = {
+  return await voyager("POST", "voyagerMessagingDashMessengerActionCreate?action=create", {
     conversations: [conversa],
-    eventCreate: { value: { "com.linkedin.voyager.messaging.create.MessageCreate":
-      { body: texto, attachments: [] } } },
+    eventCreate: { value: { "com.linkedin.voyager.messaging.create.MessageCreate": { body: texto, attachments: [] } } },
     dedupeKey: `linkzapp-${Date.now()}`,
-  };
-  const r = await apiInstance.post(
-    "/voyager/api/voyagerMessagingDashMessengerActionCreate?action=create", corpo);
-  return { ok: r.status === 200, status: r.status };
+  });
 }));
 
-// ------------------------------------------------ rede
 app.post("/conexoes", proteger(async ({ limite = 100 }) => {
-  return await getMyConnections(limite);
+  return await voyager("GET", `relationships/dash/connections?start=0&count=${limite}`);
 }));
-app.post("/convites_recebidos", proteger(async () => await receivedInvitation()));
-app.post("/convites_enviados", proteger(async () => await sentInvitation()));
+app.post("/convites_recebidos", proteger(async () => {
+  return await voyager("GET", "relationships/invitations?q=receivedInvitation&state=PENDING");
+}));
+app.post("/convites_enviados", proteger(async () => {
+  return await voyager("GET", "relationships/invitations?q=sentInvitation&state=SENT");
+}));
 app.post("/aceitar_convite", proteger(async ({ urn }) => {
-  // aceitar convite: POST do relacionamento (a Voyager não exporta ainda)
-  const { apiInstance } = require("@florydev/linkedin-api-voyager/dist/core/config");
-  const r = await apiInstance.post("/voyager/api/relationships/invitations/accept", { invitationUrn: urn });
-  return { ok: r.status === 200 };
+  return await voyager("POST", "relationships/invitations?action=accept", { invitationUrns: [urn] });
 }));
 app.post("/convidar", proteger(async ({ perfil, mensagem = "" }) => {
-  return await sendConnectionRequest({ profileId: perfil, message: mensagem });
+  return await voyager("POST", "relationships/invitations?action=create", {
+    invitations: [{ memberUrn: `urn:li:member:${perfil}`, invitationType: "PROFILE", message: mensagem || undefined }] });
 }));
-app.post("/remover_conexao", proteger(async ({ perfil }) => {
-  return await removeConnection(perfil);
+app.post("/seguir", proteger(async ({ perfil }) => {
+  return await voyager("POST", "socialActions/urn:li:member:" + perfil + "/actions?action=follow", { actor: `urn:li:person:${perfil}` });
 }));
-app.post("/seguir", proteger(async ({ perfil }) => await followProfile(perfil)));
-app.post("/deixar_de_seguir", proteger(async ({ perfil }) => await unfollowProfile(perfil)));
-app.post("/conexoes_de", proteger(async ({ perfil, limite = 50 }) => {
-  return await getProfileConnections(perfil, limite);
-}));
-app.post("/seguidores_de", proteger(async ({ perfil, limite = 50 }) => {
-  return await getProfileFollowers(perfil, limite);
-}));
-app.post("/seguindo_de", proteger(async ({ perfil, limite = 50 }) => {
-  return await getProfileFollowing(perfil, limite);
+app.post("/deixar_de_seguir", proteger(async ({ perfil }) => {
+  return await voyager("POST", "feed/dash/followingStates/urn:li:fsd_followingState:" + perfil, { followingState: "UNFOLLOWED" });
 }));
 
-// ------------------------------------------------ busca
 app.post("/buscar_pessoas", proteger(async ({ texto, limite = 20 }) => {
-  return await searchPeople(texto, limite);
+  return await voyager("GET", `search/dash/clusters?origin=GLOBAL_SEARCH_HEADER&q=all&query=${encodeURIComponent(texto)}&start=0&count=${limite}`);
 }));
 app.post("/buscar_empresas", proteger(async ({ texto, limite = 20 }) => {
-  return await getCompany(texto);
+  return await voyager("GET", `search/dash/clusters?origin=GLOBAL_SEARCH_HEADER&q=companies&query=${encodeURIComponent(texto)}&start=0&count=${limite}`);
 }));
 
-// ------------------------------------------------ reações (experimentais)
 app.post("/reagir", proteger(async ({ urn, tipo = "LIKE" }) => {
-  const { apiInstance } = require("@florydev/linkedin-api-voyager/dist/core/config");
-  const corpo = {
-    reactionType: tipo,
-    objectUrn: urn,
-  };
-  const r = await apiInstance.post("/voyager/api/social/actions/reactions", corpo);
-  return { ok: r.status === 201 || r.status === 200 };
+  return await voyager("POST", `socialActions/${urn}/reactions?action=create`, { reactionType: tipo });
 }));
-
 app.post("/comentar", proteger(async ({ urn, texto }) => {
-  const { apiInstance } = require("@florydev/linkedin-api-voyager/dist/core/config");
-  const r = await apiInstance.post("/voyager/api/social/actions/comments", {
-    objectUrn: urn, comment: { text: texto },
-  });
-  return { ok: r.status === 201 || r.status === 200 };
+  return await voyager("POST", `socialActions/${urn}/comments?action=create`, { comment: { text: texto } });
 }));
-
 app.post("/publicar", proteger(async ({ texto, visibilidade = "PUBLIC" }) => {
-  const { apiInstance } = require("@florydev/linkedin-api-voyager/dist/core/config");
-  const autor = (await getMe()).entityUrn || (await getMe()).id;
-  const corpo = {
-    author: autor.startsWith("urn:") ? autor : `urn:li:person:${autor}`,
-    commentary: texto,
-    visibility: visibilidade,
-    distribution: { feedDistribution: "MAIN_FEED", targetEntities: [],
-                    thirdPartyDistributionChannels: [] },
-    lifecycleState: "PUBLISHED",
-    isReshareDisabledByAuthor: false,
-  };
-  const r = await apiInstance.post(
-    "/voyager/api/contentcreation/normShares", corpo);
-  return { ok: r.status === 201 || r.status === 200, urn: r.headers["x-restli-id"] };
+  const eu = await voyager("GET", "me");
+  return await voyager("POST", "contentcreation/normShares", {
+    author: eu?.id_urn, commentary: texto, visibility: visibilidade,
+    distribution: { feedDistribution: "MAIN_FEED", targetEntities: [], thirdPartyDistributionChannels: [] },
+    lifecycleState: "PUBLISHED", isReshareDisabledByAuthor: false,
+  });
 }));
 
-// ------------------------------------------------ tempo real (SSE)
-app.get("/sse", (req, res) => {
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.flushHeaders();
-
-  const parar = linkedinSSE(
-    ["conversationsBroadcast", "messengerNewMessage", "notifications"],
-    (evento) => {
-      res.write(`data: ${JSON.stringify(evento)}\n\n`);
-    });
-
-  req.on("close", () => {
-    try { parar && parar(); } catch (_) {}
-  });
-});
-
-app.get("/saudacao", (_req, res) => res.json({ app: "linkzapp-sidecar", ok: true }));
-
-const PORTA = 8720;
-app.listen(PORTA, "127.0.0.1", () => {
-  console.log(`[linkzapp-sidecar] no ar em http://127.0.0.1:${PORTA}`);
-});
+app.listen(PORTA, "127.0.0.1", () => log(`no ar em http://127.0.0.1:${PORTA} (CDP ${PORTA_CDP})`));

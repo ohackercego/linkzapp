@@ -1,0 +1,20 @@
+feat: sidecar v2 via CDP — o navegador real do usuário como transporte
+
+Por que: o LinkedIn derruba sessões usadas fora de navegador real (cookie
+x UA x TLS x IP). Cookies colados morrem em minutos (li_at=delete me).
+
+Como funciona agora: o sidecar abre um Chrome DEDICADO com perfil
+persistente (%LOCALAPPDATA%/LinkZapp/chrome-profile), o usuário loga UMA
+vez nele, e TODAS as chamadas saem do próprio Chrome (cookie jar vivo,
+TLS do Chromium, fingerprint real) — indistinguível do site.
+
+- rotas: /sessao (abre Chrome + valida), /me, /perfil (8 seções), /feed
+  (home — a lib Voyager tem só um stub), /posts_de, /post, /comentarios,
+  /inbox, /mensagens, /enviar, /conexoes, /convites_*,
+  /aceitar_convite, /convidar, /seguir, /deixar_de_seguir,
+  /buscar_pessoas, /buscar_empresas, /reagir, /comentar, /publicar,
+  /injetar_cookies (importa cookies do navegador do usuário),
+  /navegar, /tela, /debug_cookies (diagnóstico)
+- interface: menu Conta > Conectar abre o Chrome, dialogo de progresso
+  com instruções faladas (NVDA), status final anunciado
+- detector de login corrigido para o LinkedIn atual (authwall + título)

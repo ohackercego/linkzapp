@@ -52,8 +52,9 @@ class JanelaPrincipal(wx.Frame):
         # ── menu
         menu_barra = wx.MenuBar()
         m_conta = wx.Menu()
-        m_conta.Append(wx.ID_ANY, "&Conectar...\tCtrl+C",
-                       "Cola os cookies do LinkedIn e conecta")
+        self.item_conectar = m_conta.Append(wx.ID_ANY, "&Conectar...\tCtrl+C",
+                       "Abre o Chrome do LinkZapp e conecta a tua conta")
+        self.Bind(wx.EVT_MENU, self._conectar, self.item_conectar)
         m_conta.AppendSeparator()
         m_sair = m_conta.Append(wx.ID_EXIT, "Sai&r\tAlt+F4")
         self.Bind(wx.EVT_MENU, lambda e: self.Close(), m_sair)
@@ -108,7 +109,64 @@ class JanelaPrincipal(wx.Frame):
         painel.SetSizer(sizer)
         self.conteudo.AddPage(painel, chave)
 
-    # ------------------------------------------------ misc
+    # ------------------------------------------------ conexão
+    def _conectar(self, evento):
+        """Abre o Chrome dedicado do LinkZapp e espera o login do usuário.
+        O LinkedIn derruba sessões usadas fora de navegador real — a sessão
+        aqui é a do próprio Chrome (login normal, uma única vez)."""
+        import threading
+        import requests
+
+        self.fala.falar("Conectando. Uma janela do Chrome vai abrir. "
+                        "Se pedir, faça o login do LinkedIn dentro dela.")
+        self.barra.SetStatusText("Conectando — abre e loga no Chrome que abriu...")
+
+        resultado = {}
+
+        def trabalho():
+            try:
+                # 1) o sidecar abre o Chrome dedicado e valida a sessão:
+                r = requests.post("http://127.0.0.1:8720/sessao",
+                                  json={}, timeout=240)
+                resultado["status"] = r.status_code
+                resultado["dados"] = r.json()
+            except Exception as e:
+                resultado["erro"] = str(e)
+
+        t = threading.Thread(target=trabalho, daemon=True)
+        t.start()
+
+        # diálogo de espera (o usuário loga no Chrome enquanto isso)
+        dialogo = wx.ProgressDialog("Conectar ao LinkedIn",
+            "Uma janela do Chrome abriu.\n\n"
+            "1. Faça o login do LinkedIn dentro dela (se pedir).\n"
+            "2. Quando o feed carregar, o LinkZapp conecta sozinho.\n\n"
+            "Esperando o login...",
+            maximum=100, parent=self,
+            style=wx.PD_CAN_ABORT | wx.PD_APP_MODAL | wx.PD_SMOOTH)
+        passo = 0
+        while t.is_alive():
+            passo = (passo + 2) % 100
+            wx.MilliSleep(300)
+            _, seguiu = dialogo.Update(passo)
+            if not seguiu:
+                break
+        dialogo.Destroy()
+
+        if resultado.get("status") == 200:
+            eu = resultado["dados"].get("eu", {})
+            nome = eu.get("fullName") or eu.get("firstName") or "conta"
+            self.barra.SetStatusText(f"Conectado: {nome}")
+            self.fala.falar(f"Conectado ao LinkedIn como {nome}. "
+                            "Feed, mensagens, rede, busca e perfil prontos.")
+        else:
+            erro = (resultado.get("dados") or {}).get("erro",
+                    resultado.get("erro", "falha desconhecida"))
+            self.barra.SetStatusText("Não conectou — vê a janela do Chrome")
+            self.fala.falar("Não conectei. Vê a janela do Chrome.")
+            wx.MessageBox(f"Não conectei ao LinkedIn:\n\n{erro}",
+                          "Conexão", wx.ICON_WARNING)
+
     def _sobre(self, evento):
         wx.MessageBox(
             f"{NOME} {VERSAO}\n\nCliente não oficial do LinkedIn para "
