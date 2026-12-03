@@ -322,9 +322,16 @@ function escutar_feed(page) {
   });
 }
 
+let feed_cache = { quando: 0, dados: null };
 app.post("/feed", proteger(async ({ limite = 20 }) => {
+  // cache de 60s: F5 repetido não toca no LinkedIn
+  if (feed_cache.dados && Date.now() - feed_cache.quando < 60000) {
+    return feed_cache.dados;
+  }
   const page = await garantir_pagina();
-  if (!page.url().includes("/feed/")) {
+  // NÃO navegar se já está no feed (cada goto é um request que o
+  // LinkedIn conta — F5 repetido = 429):
+  if (!page.url().includes("linkedin.com/feed/")) {
     await page.goto("https://www.linkedin.com/feed/",
       { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
     await page.waitForTimeout(2500);
@@ -366,7 +373,8 @@ app.post("/feed", proteger(async ({ limite = 20 }) => {
     }
     return saida;
   }, limite);
-  return { total: posts.length, posts };
+  feed_cache = { quando: Date.now(), dados: { total: posts.length, posts } };
+  return feed_cache.dados;
 }));
 
 // parser do feed -> lista de posts limpa (autor, texto, tempo, reações)
