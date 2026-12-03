@@ -1,6 +1,12 @@
-fix: 429 do LinkedIn no F5 — cache de 60s e sem re-navegação
+feat: interface REAL — todas as abas ligadas ao sidecar
 
-Cada /feed re-navegava a página (goto /feed) = um request a mais a cada
-F5, e o LinkedIn conta. Agora: (1) se a página já está no feed, extrai
-o DOM sem navegar; (2) cache de 60s na resposta (F5 repetido não toca no
-LinkedIn); (3) janela sobe via pythonw (sem console).
+A janela tinha placeholders "(construção em andamento)". Agora:
+
+- FEED: botão Atualizar (F5 com aceleradora) -> sidecar /feed ->
+  ListCtrl com Autor/Tempo/Post/Reações; Enter no post fala o conteúdo
+  (accessible-output2); status e anúncio falado em cada passo
+- MENSAGENS: botão inbox -> /inbox -> lista de conversas
+- REDE: conexões e convites recebidos -> /conexoes, /convites_recebidos
+- BUSCA: campo + /buscar_pessoas -> lista com nome/headline
+- PERFIL: botão -> /perfil (mini + experiências) -> caixa de texto
+- Conectar: ao conectar, carrega o feed automaticamente; erros falados
