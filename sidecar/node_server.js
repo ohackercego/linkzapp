@@ -167,6 +167,17 @@ function proteger(fn) {
 app.get("/saudacao", (_req, res) => res.json({ app: "linkzapp-sidecar", versao: 2, modo: estado.modo, conectado: estado.conectado }));
 app.get("/estado", (_req, res) => res.json(estado));
 
+app.post("/limpar_cookies", async (_req, res) => {
+  try {
+    const page = await garantir_pagina();
+    const cookies = await page.context().cookies("https://www.linkedin.com");
+    for (const c of cookies) {
+      await page.context().clearCookies({ name: c.name, domain: c.domain });
+    }
+    res.json({ ok: true, apagados: cookies.length });
+  } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
+});
+
 app.post("/injetar_cookies", async (req, res) => {
   // cookies do arquivo netscape do usuário -> Chrome dedicado via CDP
   try {
@@ -212,6 +223,38 @@ app.post("/navegar", async (req, res) => {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
     const texto = await page.evaluate(() => document.body.innerText);
     res.json({ url: page.url(), texto: texto.slice(0, 500000) });
+  } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
+});
+
+app.post("/capturar_feed", async (req, res) => {
+  // escuta as respostas do feed na página por N segundos (o site carrega
+  // o feed e nós capturamos as URLs reais com queryId):
+  try {
+    const limite = (req.body || {}).segundos || 15;
+    const page = await garantir_pagina();
+    const urls = [];
+    const listener = (resposta) => {
+      const u = resposta.url();
+      if (u.includes("/graphql") || (u.includes("/feed") && u.includes("voyager"))) {
+        urls.push(u);
+      }
+    };
+    page.on("response", listener);
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+    await page.waitForTimeout(limite * 1000);
+    page.off("response", listener);
+    res.json({ total: urls.length, urls: urls.slice(0, 10) });
+  } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
+});
+
+app.post("/html_main", async (_req, res) => {
+  try {
+    const page = await garantir_pagina();
+    const html = await page.evaluate(() => {
+      const main = document.querySelector("main") || document.body;
+      return main.innerHTML.slice(0, 400000);
+    });
+    res.json({ html });
   } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
 });
 
@@ -281,39 +324,49 @@ function escutar_feed(page) {
 
 app.post("/feed", proteger(async ({ limite = 20 }) => {
   const page = await garantir_pagina();
-  // 1) garante uma rota capturada: recarrega o feed com o escutador ativo
-  if (!feed_rota) {
-    escutar_feed(page);
-    try {
-      await page.goto("https://www.linkedin.com/feed/",
-        { waitUntil: "networkidle", timeout: 60000 });
-    } catch (e) { log("goto do feed:", String(e.message).slice(0, 80)); }
-    await page.waitForTimeout(3000);
+  if (!page.url().includes("/feed/")) {
+    await page.goto("https://www.linkedin.com/feed/",
+      { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+    await page.waitForTimeout(2500);
   }
-  if (!feed_rota) throw new Error("não capturei a rota do feed ainda — "
-      + "abre o feed no Chrome e tenta de novo");
+  // rolar para carregar os primeiros posts (lazy):
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight * 0.5));
+  await page.waitForTimeout(1200);
 
-  // 2) busca o feed via a rota capturada, dentro da página
-  const resultado = await page.evaluate(async ({ rota, limite }) => {
-    const u = new URL(rota.url_base);
-    const queryId = rota.queryId;
-    // as variables do main feed (o site usa estas):
-    const variables = `(start:0,count:${limite},includeLongTermHistory:true)`;
-    const url = `${u.origin}${u.pathname}?variables=${encodeURIComponent(variables)}&queryId=${queryId}`;
-    const csrf = (document.cookie.match(/JSESSIONID=([^;]+)/) || [])[1] || "";
-    const r = await fetch(url, { credentials: "include",
-      headers: { "accept": "application/vnd.linkedin.normalized+json+2.1",
-                 "csrf-token": csrf,
-                 "x-restli-protocol-version": "2.0.0" } });
-    const texto = await r.text();
-    let dados = null;
-    try { dados = JSON.parse(texto); } catch (_) { dados = texto; }
-    return { status: r.status, dados };
-  }, { rota: feed_rota, limite });
-  if (resultado.status !== 200) {
-    throw new Error(`feed respondeu ${resultado.status}`);
-  }
-  return resultado.dados;
+  // O LinkedIn 2026 usa classes ofuscadas (ifx*). Os posts são os blocos
+  // com <p><span> de texto longo — extrair pelo texto e estrutura:
+  const posts = await page.evaluate((limite) => {
+    const saida = [];
+    const vistos = new Set();
+    // todo <p> com <span> grande é candidato (post ou headline de autor)
+    for (const p of document.querySelectorAll("p")) {
+      if (saida.length >= limite) break;
+      const span = p.querySelector("span");
+      if (!span) continue;
+      const texto = (span.innerText || "").trim();
+      if (texto.length < 45) continue;
+      // o bloco do post = ancestral comum de tamanho razoável:
+      let bloco = p.closest("div");
+      for (let k = 0; k < 6 && bloco; k++) {
+        if ((bloco.innerText || "").length > 250) break;
+        bloco = bloco.parentElement;
+      }
+      if (!bloco) continue;
+      const completo = (bloco.innerText || "").trim();
+      if (completo.length < 80 || vistos.has(completo.slice(0, 120))) continue;
+      vistos.add(completo.slice(0, 120));
+      // autor = primeira linha do bloco (ou a headline <p> anterior):
+      const linhas = completo.split("\n").filter(l => l.trim());
+      saida.push({
+        autor: linhas[0] || "",
+        tempo: linhas[1] && /h|m|d|sem/.test(linhas[1]) ? linhas[1] : "",
+        texto: texto.slice(0, 600),
+        completo: completo.slice(0, 1000),
+      });
+    }
+    return saida;
+  }, limite);
+  return { total: posts.length, posts };
 }));
 
 // parser do feed -> lista de posts limpa (autor, texto, tempo, reações)

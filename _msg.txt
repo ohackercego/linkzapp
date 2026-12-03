@@ -1,8 +1,12 @@
-fix(sidecar): perfil dedicado restaurado (Chrome 136+ bloqueia CDP no
-perfil padrao do usuario — remote-debugging-port so funciona com
-user-data-dir proprio); fluxo de primeiro uso: Conta > Conectar abre o
-Chrome do LinkZapp, o usuario loga o LinkedIn UMA vez, a sessao persiste
-no perfil dedicado; feed de noticias implementado com captura automatica
-do queryId GraphQL real do site (page.on response MainFeed) + parser
-/feed_limpo; rotas: /injetar_cookies (importa cookies do navegador do
-usuario para o perfil dedicado), /navegar, /tela, /debug_cookies
+feat: FEED DE NOTÍCIAS funcionando — parser por estrutura de texto
+
+O LinkedIn 2026 usa classes CSS ofuscadas (ifx*) que mudam a cada deploy:
+seletores estáticos (feed-shared-update-v2 etc) nunca casam. O parser
+agora extrai os posts pela ESTRUTURA semântica (blocos <p><span> grandes
++ ancestral com texto completo), dedupe por conteúdo, autor/primeira
+linha e tempo na segunda linha.
+
+Teste real (conta do usuário, logado via clone do perfil): 10 posts
+extraídos do feed principal — autores, textos, headlines corretos.
+
+Também: /html_main com 400KB para diagnóstico do DOM.
