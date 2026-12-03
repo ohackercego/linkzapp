@@ -14,7 +14,12 @@ app.use(express.json({ limit: "2mb" }));
 
 const PORTA = 8720;
 const PORTA_CDP = 9223;
-const PERFIL = path.join(os.tmpdir(), "..", "Local", "LinkZapp", "chrome-profile");
+// PERFIL: dedicado do LinkZapp (CDP é bloqueado pelo Chrome 136+ no
+// perfil padrão). O usuário loga no LinkedIn UMA VEZ nesse perfil; a
+// sessão persiste entre execuções. Sobreponível com LINKZAPP_PERFIL.
+const PERFIL = process.env.LINKZAPP_PERFIL
+  ? path.resolve(process.env.LINKZAPP_PERFIL)
+  : path.join(process.env.LOCALAPPDATA || "", "LinkZapp", "chrome-profile");
 const CDP = `http://127.0.0.1:${PORTA_CDP}`;
 
 let navegador = null, contexto = null, pagina_li = null;
@@ -30,7 +35,7 @@ async function anexar_ou_abrir_chrome() {
   ].find(p => fs.existsSync(p));
   if (!chromeExe) throw new Error("Google Chrome nao encontrado");
   fs.mkdirSync(PERFIL, { recursive: true });
-  log("abrindo Chrome dedicado na porta", PORTA_CDP);
+  log("abrindo Chrome na porta", PORTA_CDP, "perfil", PERFIL);
   const { spawn } = require("child_process");
   spawn(chromeExe, [
     `--remote-debugging-port=${PORTA_CDP}`,
@@ -253,9 +258,97 @@ app.post("/perfil", proteger(async ({ alvo }) => {
   return { mini, posicoes, educacao, skills, certificacoes, projetos, linguas, recomendacoes, sobre };
 }));
 
-// feed principal (a lib Voyager tem so um stub)
+// ------------------------------------------------ FEED DE NOTÍCIAS
+// O feed da home usa GraphQL com queryId que muda por versão do site.
+// Técnica robusta: escutar as respostas do feed enquanto a página carrega
+// e guardar o queryId/variables reais; depois reusar na paginação.
+let feed_rota = null;   // {queryId, variables_base} capturadas do site
+
+function escutar_feed(page) {
+  page.on("response", async (resposta) => {
+    const url = resposta.url();
+    if (!url.includes("/graphql") || !url.includes("MainFeed")) return;
+    try {
+      const u = new URL(url);
+      const queryId = u.searchParams.get("queryId");
+      if (queryId && (!feed_rota || feed_rota.queryId !== queryId)) {
+        feed_rota = { queryId, url_base: url.split("?")[0] };
+        log("rota do feed capturada:", queryId);
+      }
+    } catch (_) {}
+  });
+}
+
 app.post("/feed", proteger(async ({ limite = 20 }) => {
-  return await voyager("GET", `feed?modulesToSummarize=NETSHARES&count=${limite}&start=0`);
+  const page = await garantir_pagina();
+  // 1) garante uma rota capturada: recarrega o feed com o escutador ativo
+  if (!feed_rota) {
+    escutar_feed(page);
+    try {
+      await page.goto("https://www.linkedin.com/feed/",
+        { waitUntil: "networkidle", timeout: 60000 });
+    } catch (e) { log("goto do feed:", String(e.message).slice(0, 80)); }
+    await page.waitForTimeout(3000);
+  }
+  if (!feed_rota) throw new Error("não capturei a rota do feed ainda — "
+      + "abre o feed no Chrome e tenta de novo");
+
+  // 2) busca o feed via a rota capturada, dentro da página
+  const resultado = await page.evaluate(async ({ rota, limite }) => {
+    const u = new URL(rota.url_base);
+    const queryId = rota.queryId;
+    // as variables do main feed (o site usa estas):
+    const variables = `(start:0,count:${limite},includeLongTermHistory:true)`;
+    const url = `${u.origin}${u.pathname}?variables=${encodeURIComponent(variables)}&queryId=${queryId}`;
+    const csrf = (document.cookie.match(/JSESSIONID=([^;]+)/) || [])[1] || "";
+    const r = await fetch(url, { credentials: "include",
+      headers: { "accept": "application/vnd.linkedin.normalized+json+2.1",
+                 "csrf-token": csrf,
+                 "x-restli-protocol-version": "2.0.0" } });
+    const texto = await r.text();
+    let dados = null;
+    try { dados = JSON.parse(texto); } catch (_) { dados = texto; }
+    return { status: r.status, dados };
+  }, { rota: feed_rota, limite });
+  if (resultado.status !== 200) {
+    throw new Error(`feed respondeu ${resultado.status}`);
+  }
+  return resultado.dados;
+}));
+
+// parser do feed -> lista de posts limpa (autor, texto, tempo, reações)
+app.post("/feed_limpo", proteger(async ({ limite = 20 }) => {
+  const bruto = await (async () => {
+    const req = { body: { limite } };
+    let capturado;
+    // reuso interno da rota /feed:
+    const page = await garantir_pagina();
+    if (!feed_rota) throw new Error("rota do feed não capturada");
+    const resultado = await page.evaluate(async ({ rota, limite }) => {
+      const u = new URL(rota.url_base);
+      const variables = `(start:0,count:${limite},includeLongTermHistory:true)`;
+      const url = `${u.origin}${u.pathname}?variables=${encodeURIComponent(variables)}&queryId=${rota.queryId}`;
+      const csrf = (document.cookie.match(/JSESSIONID=([^;]+)/) || [])[1] || "";
+      const r = await fetch(url, { credentials: "include",
+        headers: { "accept": "application/vnd.linkedin.normalized+json+2.1",
+                   "csrf-token": csrf,
+                   "x-restli-protocol-version": "2.0.0" } });
+      return { status: r.status, texto: await r.text() };
+    }, { rota: feed_rota, limite });
+    if (resultado.status !== 200) throw new Error(`feed ${resultado.status}`);
+    return JSON.parse(resultado.texto);
+  })();
+
+  // parse do normalized-json do LinkedIn:
+  const posts = [];
+  const included = bruto.included || [];
+  for (const item of included) {
+    const tipo = item.$type || "";
+    if (tipo.includes("FeedUpdate") || tipo.includes("MainFeedUpdate")) {
+      posts.push(item);
+    }
+  }
+  return { total: posts.length, posts };
 }));
 
 app.post("/posts_de", proteger(async ({ alvo, limite = 20 }) => {
