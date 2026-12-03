@@ -51,10 +51,14 @@ async function anexar_ou_abrir_chrome() {
   navegador = await chromium.connectOverCDP(CDP);
   contexto = navegador.contexts()[0] || await navegador.newContext();
   pagina_li = contexto.pages().find(p => p.url().includes("linkedin.com"));
-  if (!pagina_li) pagina_li = await contexto.newPage();
-  if (!pagina_li.url().includes("linkedin.com")) {
-    await pagina_li.goto("https://www.linkedin.com/feed/", { waitUntil: "domcontentloaded", timeout: 60000 });
+  if (!pagina_li) {
+    // não há aba do LinkedIn: abrir UMA (primeira execução)
+    pagina_li = await contexto.newPage();
+    await pagina_li.goto("https://www.linkedin.com/feed/",
+      { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
   }
+  // JÁ há aba do LinkedIn: NÃO re-navegar (cada goto é request que o
+  // LinkedIn conta e transforma em 429)
   estado.modo = "chrome-dedicado";
   return pagina_li;
 }
@@ -101,19 +105,34 @@ async function voyager(metodo, caminho, corpo) {
   // Testar os DOIS transportes: window.fetch (com wrapper, que o site
   // usa) SEM headers custom (o wrapper adiciona csrf automaticamente):
   const resultado = await page.evaluate(async ({ metodo, caminho, corpo }) => {
-    const opt = { method: metodo, credentials: "include" };
-    if (corpo !== undefined) {
-      opt.headers = { "content-type": "application/json",
-                      "accept": "application/vnd.linkedin.normalized+json+2.1" };
-      opt.body = JSON.stringify(corpo);
-    } else {
-      opt.headers = { "accept": "application/vnd.linkedin.normalized+json+2.1" };
-    }
-    const r = await fetch(`https://www.linkedin.com/voyager/api/${caminho}`, opt);
-    const texto = await r.text();
-    let dados = null;
-    try { dados = JSON.parse(texto); } catch (_) { dados = texto; }
-    return { status: r.status, dados };
+    // XHR com os MESMOS headers que o site manda nas XHR do voyager
+    // (o fetch do site é interceptado pelo wrapper dele e falha para
+    // chamadas avaliadas externamente — o XHR escapa do wrapper):
+    return await new Promise((resolver) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(metodo, `https://www.linkedin.com/voyager/api/${caminho}`, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("accept",
+        "application/vnd.linkedin.normalized+json+2.1");
+      xhr.setRequestHeader("x-restli-protocol-version", "2.0.0");
+      xhr.setRequestHeader("x-li-lang", "pt_BR");
+      xhr.setRequestHeader("x-li-track", JSON.stringify({
+        clientVersion: "1.13.45589", mpVersion: "1.13.45589", osName: "web",
+        timezoneOffset: 180, timezone: "America/Sao_Paulo",
+        deviceFormFactor: "DESKTOP", mpName: "voyager-web",
+        displayDensity: 1, displayWidth: 1536, displayHeight: 864 }));
+      if (corpo !== undefined) {
+        xhr.setRequestHeader("content-type", "application/json");
+      }
+      xhr.onload = () => {
+        let dados = null;
+        try { dados = JSON.parse(xhr.responseText); } catch (_) { dados = xhr.responseText; }
+        resolver({ status: xhr.status, dados });
+      };
+      xhr.onerror = () => resolver({ status: 0, dados: { erro: "XHR falhou" } });
+      xhr.ontimeout = () => resolver({ status: 0, dados: { erro: "XHR timeout" } });
+      xhr.send(corpo !== undefined ? JSON.stringify(corpo) : null);
+    });
   }, { metodo, caminho, corpo });
   if (resultado.status === 302 || resultado.status === 401 || resultado.status === 403) {
     const erro = new Error(`LinkedIn recusou (${resultado.status}) — sessão pode estar deslogada`);
@@ -270,16 +289,31 @@ app.post("/tela", async (_req, res) => {
 
 app.post("/sessao", async (_req, res) => {
   try {
-    const page = await anexar_ou_abrir_chrome();
+    // MESMO caminho do /tela (que funciona estável): garantir_pagina
+    // reusa a aba viva em vez de re-anexar o navegador (re-anexar criava
+    // um novo handler e a detecção rodava sobre a página em recarga):
+    const page = await garantir_pagina();
+    await page.waitForTimeout(800);
     const logado = await page.evaluate(() => {
       const wall = document.querySelector(".sign-in-form-container, .authwall, #session_key, .login-form");
       if (wall) return false;
       return /Feed \| LinkedIn|Início/.test(document.title + " " + document.body.innerText.slice(0, 500));
     });
     if (!logado) return res.status(401).json({ erro: "O Chrome do LinkZapp nao esta logado no LinkedIn. Faca login na janela do Chrome que abriu e clique Conectar de novo." });
-    const eu = await voyager("GET", "me");
+    // o /me da API responde 403 para XHR avaliadas; o NOME já está no DOM
+    // do feed (barra lateral) — usar o DOM como fonte do "eu":
+    let eu = {};
+    try {
+      eu = await page.evaluate(() => {
+        const texto = document.body.innerText;
+        // o nome aparece após o bloco "Anunciar\n\n":
+        const m = texto.match(/Anunciar\s*\n\s*\n([^\n]+)\n([^\n]+)/);
+        if (!m) return {};
+        return { fullName: m[1].trim(), headline: m[2].trim() };
+      });
+    } catch (_) {}
     estado.conectado = true;
-    estado.conta = eu?.fullName || eu?.firstName || "conta";
+    estado.conta = eu?.fullName || "conta";
     res.json({ ok: true, eu });
   } catch (e) { res.status(502).json({ erro: String(e.message || e) }); }
 });

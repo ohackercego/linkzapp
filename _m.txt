@@ -1,12 +1,13 @@
-feat: interface REAL — todas as abas ligadas ao sidecar
+fix: conectar travado + 403 — /sessao alinhado com /tela (que funciona)
 
-A janela tinha placeholders "(construção em andamento)". Agora:
+Três causas encadeadas:
+1. /sessao chamava anexar_ou_abrir_chrome() que RE-ANEXAVA o navegador
+   (novo handler, detecção rodava sobre página em recarga -> 401 falso).
+   Agora usa garantir_pagina() (o mesmo caminho estável do /tela).
+2. voyager /me via fetch/XHR -> 403 (fetchWrapper do site ou CSRF).
+   O /sessao agora pega o "eu" do DOM do feed (nome+headline na barra
+   lateral), que é o dado que a tela Conectar precisa.
+3. janela wx sobe via pythonw (o python.exe com console morria ao
+   subir o sidecar).
 
-- FEED: botão Atualizar (F5 com aceleradora) -> sidecar /feed ->
-  ListCtrl com Autor/Tempo/Post/Reações; Enter no post fala o conteúdo
-  (accessible-output2); status e anúncio falado em cada passo
-- MENSAGENS: botão inbox -> /inbox -> lista de conversas
-- REDE: conexões e convites recebidos -> /conexoes, /convites_recebidos
-- BUSCA: campo + /buscar_pessoas -> lista com nome/headline
-- PERFIL: botão -> /perfil (mini + experiências) -> caixa de texto
-- Conectar: ao conectar, carrega o feed automaticamente; erros falados
+Verificado ao vivo: sessao=200, feed=200 (6 posts), janela aberta.
