@@ -90,18 +90,48 @@ function proteger(fn) {
 
 // ------------------------------------------------ sessão
 app.post("/sessao", async (req, res) => {
-  const { li_at, JSESSIONID } = req.body || {};
+  const { li_at, JSESSIONID, cookies_extras } = req.body || {};
   if (!li_at || !JSESSIONID) {
     return res.status(400).json({ erro: "li_at e JSESSIONID obrigatórios" });
   }
-  Client({ li_at, JSESSIONID });
+  const api = Client({ li_at, JSESSIONID });
   credenciais = { li_at, JSESSIONID };
+
+  // UA/x-li-track do Windows real (o default da lib é Mac — o LinkedIn
+  // cruza UA×cookie e derruba sessão de UA diferente do login):
+  api.defaults.headers["user-agent"] =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+  api.defaults.headers["x-li-track"] = JSON.stringify({
+    clientVersion: "1.13.45589", mpVersion: "1.13.45589", osName: "web",
+    timezoneOffset: 180, timezone: "America/Sao_Paulo",
+    deviceFormFactor: "DESKTOP", mpName: "voyager-web",
+    displayDensity: 1, displayWidth: 1536, displayHeight: 864 });
+
+  // A Voyager embute um header `cookie` HARDCODE (cookies de outra sessão)
+  // — com cookies reais de terceiros o LinkedIn responde 302 em rotas
+  // sensíveis. Sobrescrever com os cookies REAIS quando o cliente os manda:
+  if (cookies_extras && typeof cookies_extras === "string") {
+    // só sobrescreve quando o cliente manda o cookie COMPLETO do navegador
+    api.defaults.headers.cookie = cookies_extras;
+  }
+
   try {
     const eu = await getMe();
     res.json({ ok: true, eu });
   } catch (e) {
     credenciais = null;
-    res.status(401).json({ erro: String(e.message || e) });
+    const msg = String(e.message || e);
+    if (msg.includes("302") || msg.toLowerCase().includes("auth")) {
+      res.status(401).json({
+        erro: "Sessão do LinkedIn inválida ou expirada. Exporte os cookies "
+            + "de NOVO no navegador (F12 > Application > Cookies > "
+            + "li_at e JSESSIONID) e cole aqui. Se acabou de exportar, o "
+            + "LinkedIn pode ter derrubado a sessão por uso fora do "
+            + "navegador — faça login de novo e exporte imediatamente." });
+    } else {
+      res.status(401).json({ erro: msg });
+    }
   }
 });
 
